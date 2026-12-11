@@ -61,4 +61,130 @@ git push
 
 ![Плохой пайплайн успешно пропускает код](Screens/badPipeActions.png)
 
+## Звездочка
 
+Итак, хранение версий по тегам у нас уже настроено (см. день 3). Теперь будем ломать прод. Для этого изменим файл app/\__init\__\.py.
+
+Было:
+```python
+@app.get("/health")
+def health():
+    return {
+        "status": "ok",
+    }
+```
+
+Стало:
+```python
+@app.get("/health")
+def health():
+    return {
+        "status": "broken",
+    }, 500
+```
+
+Закоммитим эту прелесть и посмотрим, что выйдет.
+image: ${DOCKER_USER:-local}/notes-backend:${IMAGE_TAG:-latest}
+![Servis zhiv](Screens/BreakProd1.png)
+Как видно, упали 3 проверки из 4. Не упал только воркфлоу триви, который, собственно, и не проверяет, здоров ли наш образ, а только смотрит на предмет страшных вирусов, уязвимостей и прочего. Вот так выглядит упавший good workflow. 
+![Servis zhiv](Screens/BreakProd2.png)
+
+В хорошем пайплайне (см. День 3) при каждой сборке мы вешаем на образ два тега: latest и ${{ github.sha }} (уникальный хеш коммита). Все предыдущие версии сохраняются в Docker Hub. Это значит, что в любой момент времени у нас есть доступ к любому предыдущему рабочему образу, а не только к последнему latest. Это и позволяет откатываться на прошлую версию.
+
+![badDocker](Screens/starBreak.png)
+
+```bash
+  # рабочий образ (код со status: ok, нормальный ямл)
+  docker build -t local/notes-backend:good -f backend/dockerfile.good_backend ./backend
+  curl.exe -i http://localhost:5100/health
+  # не рабочий образ (испорченный ямл)
+  docker build -t local/notes-backend:bad -f backend/dockerfile.good_backend ./backend
+  $start = Get-Date
+  $env:IMAGE_TAG="good"
+  docker compose up -d
+  $end = Get-Date
+  $total = ($end - $start).TotalSeconds
+  Write-Host "Время отката: $total секунд"
+  curl.exe -i http://localhost:5100/health
+```
+
+Здесь сначала собирается образ с тегом local/notes-backend:good - это версия с нормальным кодом в run app. И дальше проверяем, живой ли образ через healthcheck. Затем собирается плохой образ с испорченным healthcheck - здесь используются локальные теги good и bad для отката. Далее начинаем замер времени и откатываемся на good.
+
+![badDocker](Screens/starTiming.png)
+
+![badDocker](Screens/healthyStar.png)
+
+Но однако лучше, когда можно откатываться по коммитам. Напишем специальный воркфлоу для отката (отдельный yaml).
+
+```yaml
+name: Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "SHA образа для отката"
+        required: true
+        type: string
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.2.2
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3.4.0
+        with:
+          username: ${{ secrets.DOCKER_USER }}
+          password: ${{ secrets.DOCKER_PASS }}
+
+      - name: Rollback backend to SHA
+        env:
+          DOCKER_USER: ${{ secrets.DOCKER_USER }}
+          IMAGE_TAG: ${{ inputs.sha }}
+        run: |
+          set -euo pipefail
+          echo "Откат backend на тег $IMAGE_TAG"
+
+          START=$(date +%s)
+
+          docker compose pull backend
+          docker compose up -d --remove-orphans backend
+
+          ok=0
+          for i in $(seq 1 15); do
+            if curl -fsS http://localhost:5100/health; then
+              ok=1
+              break
+            fi
+            sleep 2
+          done
+
+          END=$(date +%s)
+          SEC=$((END - START))
+
+          if [ "$ok" -eq 1 ]; then
+            echo "Время отката: ${SEC} сек"
+            echo "Откат выполнен" >> "$GITHUB_STEP_SUMMARY"
+            echo "- Тег: \`$IMAGE_TAG\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "Время отката: **${SEC} сек**" >> "$GITHUB_STEP_SUMMARY"
+            curl -i http://localhost:5100/health
+          else
+            echo "сервис не поднялся"
+            docker compose logs backend
+            exit 1
+          fi
+
+```
+Общая идея такая - нажимаем Run workflow, вписываем SHA предыдущей рабочей версии - и джоба: логинится в Docker Hub, тянет образ с этим тегом, пересоздаёт на нём backend через compose, ждёт, пока /health реально ответит 200, и замеряет время от pull до первого успешного ответа. Если сервис не поднялся за 30 секунд — джоба краснеет и показывает логи, чтобы не было молча зелёного отката. 
+
+Эта штука запускается только вручную из вкладки Actions, а не по пушу (вторая строчка). При начале джобы нужно передать inputs.sha  - хеш нужного коммита, куда хочется откатиться.Rollback backend to SHA — основной шаг отката: set -euo pipefail заставляет упасть при любой ошибке. env пробрасывает DOCKER_USER из секретов и IMAGE_TAG из входного sha в шаг. Дальше в цикле делаются запросы, пока не получается ответ 200 ОК. 
+
+
+![badDocker](Screens/rollbackHash.png)
+![badDocker](Screens/rollbackFull.png)
+
+Видно, что в этом случае время отката быстрее, чем локальное время отката.
