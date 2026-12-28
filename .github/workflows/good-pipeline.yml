@@ -23,6 +23,10 @@ jobs:
           pip install -r requirements.txt
           pip install pytest ruff
 
+      - name: Run tests
+        run: |
+          python3 -m pytest -v
+
       - name: Lint
         working-directory: backend
         run: ruff check .
